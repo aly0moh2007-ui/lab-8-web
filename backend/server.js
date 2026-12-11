@@ -1,31 +1,88 @@
+require("dotenv").config();
+
 const express = require("express");
 const cors = require("cors");
+const { MongoClient } = require("mongodb");
 
 const app = express();
 
 app.use(cors());
 app.use(express.json());
 
-const posts = [];
+const PORT = Number(process.env.PORT || 3000);
 
-let nextPostId = 1;
-let nextCommentId = 1;
+const client = new MongoClient(process.env.MONGODB_URI);
+
+let posts;
+let counters;
 
 
-app.get("/",(req,res) => {
-    res.send("Mini twitter is running.");
+// Generate incremental IDs
+async function getNextId(type) {
+    const counter = await counters.findOneAndUpdate(
+        { _id: type },
+        { $inc: { value: 1 } },
+        {
+            upsert: true,
+            returnDocument: "after",
+            includeResultMetadata: false
+        }
+    );
+
+    return counter.value;
+}
+
+
+// Format comments for frontend compatibility
+function formatComment(comment) {
+    const text = comment.text ?? comment.comment;
+
+    return {
+        id: comment.id,
+        text: text,
+        comment: text
+    };
+}
+
+
+// Format posts for frontend compatibility
+function formatPost(post) {
+    const title = post.title ?? post.name;
+
+    return {
+        id: post.id,
+        title: title,
+        name: title,
+        content: post.content,
+        comments: (post.comments || []).map(formatComment)
+    };
+}
+
+
+// Home route
+app.get("/", (req, res) => {
+    res.send("Mini Twitter is running with MongoDB.");
 });
 
 
-app.get("/posts", (req, res) => {
-    res.json(posts);
+// 1. Get all posts
+app.get("/posts", async (req, res) => {
+
+    const allPosts = await posts
+        .find({})
+        .sort({ id: 1 })
+        .toArray();
+
+    res.json(allPosts.map(formatPost));
 });
 
-app.get("/posts/:id", (req, res) => {
+
+// 2. Get a specific post
+app.get("/posts/:id", async (req, res) => {
 
     const id = Number(req.params.id);
 
-    const post = posts.find(p => p.id === id);
+    const post = await posts.findOne({ id });
 
     if (!post) {
         return res.status(404).json({
@@ -33,55 +90,15 @@ app.get("/posts/:id", (req, res) => {
         });
     }
 
-    res.json(post);
+    res.json(formatPost(post));
 });
 
-app.post("/posts", (req, res) => {
 
-    console.log("Received post:", req.body);
+// 3. Create a new post
+app.post("/posts", async (req, res) => {
 
     const title = req.body.title ?? req.body.name;
     const content = req.body.content;
-
-    if (
-        typeof title !== "string" ||
-        typeof content !== "string" ||
-        !title.trim() ||
-        !content.trim()
-    ) {
-        return res.status(400).json({
-            error: "Title and content are required",
-            received: req.body
-        });
-    }
-
-    const post = {
-        id: nextPostId++,
-        title: title.trim(),
-        name: title.trim(),
-        content: content.trim(),
-        comments: []
-    };
-
-    posts.push(post);
-
-    res.status(201).json(post);
-});
-
-
-app.put("/posts/:id", (req, res) => {
-
-    const id = Number(req.params.id);
-
-    const post = posts.find(p => p.id === id);
-
-    if (!post) {
-        return res.status(404).json({
-            error: "Post not found"
-        });
-    }
-
-    const { title, content } = req.body;
 
     if (
         typeof title !== "string" ||
@@ -94,44 +111,85 @@ app.put("/posts/:id", (req, res) => {
         });
     }
 
-    post.title = title.trim();
-    post.content = content.trim();
+    const post = {
+        id: await getNextId("post"),
+        title: title.trim(),
+        content: content.trim(),
+        comments: []
+    };
 
-    res.json(post);
+    await posts.insertOne(post);
+
+    res.status(201).json(formatPost(post));
 });
 
 
-app.delete("/posts/:id", (req, res) => {
+// 4. Update a post
+app.put("/posts/:id", async (req, res) => {
 
     const id = Number(req.params.id);
 
-    const index = posts.findIndex(p => p.id === id);
+    const title = req.body.title ?? req.body.name;
+    const content = req.body.content;
 
-    if (index === -1) {
+    if (
+        typeof title !== "string" ||
+        typeof content !== "string" ||
+        !title.trim() ||
+        !content.trim()
+    ) {
+        return res.status(400).json({
+            error: "Title and content are required"
+        });
+    }
+
+    const updatedPost = await posts.findOneAndUpdate(
+        { id },
+        {
+            $set: {
+                title: title.trim(),
+                content: content.trim()
+            }
+        },
+        {
+            returnDocument: "after",
+            includeResultMetadata: false
+        }
+    );
+
+    if (!updatedPost) {
         return res.status(404).json({
             error: "Post not found"
         });
     }
 
-    posts.splice(index, 1);
+    res.json(formatPost(updatedPost));
+});
+
+
+// 5. Delete a post
+app.delete("/posts/:id", async (req, res) => {
+
+    const id = Number(req.params.id);
+
+    const result = await posts.deleteOne({ id });
+
+    if (result.deletedCount === 0) {
+        return res.status(404).json({
+            error: "Post not found"
+        });
+    }
 
     res.status(204).end();
 });
 
 
-app.post("/posts/:id/comments", (req, res) => {
+// 6. Create a new comment
+app.post("/posts/:id/comments", async (req, res) => {
 
     const id = Number(req.params.id);
 
-    const post = posts.find(p => p.id === id);
-
-    if (!post) {
-        return res.status(404).json({
-            error: "Post not found"
-        });
-    }
-
-    const { text } = req.body;
+    const text = req.body.text ?? req.body.comment;
 
     if (typeof text !== "string" || !text.trim()) {
         return res.status(400).json({
@@ -139,22 +197,7 @@ app.post("/posts/:id/comments", (req, res) => {
         });
     }
 
-    const comment = {
-        id: nextCommentId++,
-        text: text.trim()
-    };
-
-    post.comments.push(comment);
-
-    res.status(201).json(comment);
-});
-
-
-app.get("/posts/:id/comments", (req, res) => {
-
-    const id = Number(req.params.id);
-
-    const post = posts.find(p => p.id === id);
+    const post = await posts.findOne({ id });
 
     if (!post) {
         return res.status(404).json({
@@ -162,11 +205,85 @@ app.get("/posts/:id/comments", (req, res) => {
         });
     }
 
-    res.json(post.comments);
+    const comment = {
+        id: await getNextId("comment"),
+        text: text.trim()
+    };
+
+    const result = await posts.updateOne(
+        { id },
+        {
+            $push: {
+                comments: comment
+            }
+        }
+    );
+
+    if (result.matchedCount === 0) {
+        return res.status(404).json({
+            error: "Post not found"
+        });
+    }
+
+    res.status(201).json(formatComment(comment));
 });
 
 
-app.listen(3000, () => {
-    console.log("Server running on http://localhost:3000");
+// 7. Get all comments of a post
+app.get("/posts/:id/comments", async (req, res) => {
+
+    const id = Number(req.params.id);
+
+    const post = await posts.findOne({ id });
+
+    if (!post) {
+        return res.status(404).json({
+            error: "Post not found"
+        });
+    }
+
+    res.json((post.comments || []).map(formatComment));
 });
 
+
+// Error handling
+app.use((err, req, res, next) => {
+
+    console.error(err.message);
+
+    res.status(500).json({
+        error: "Internal server error"
+    });
+});
+
+
+// Connect to MongoDB and start server
+async function startServer() {
+
+    try {
+        await client.connect();
+
+        const db = client.db(process.env.MONGODB_DB);
+
+        await db.command({ ping: 1 });
+
+        posts = db.collection("posts");
+        counters = db.collection("counters");
+
+        console.log("MongoDB connected successfully");
+        console.log("Database:", db.databaseName);
+
+        app.listen(PORT, () => {
+            console.log(
+                `Server running on http://localhost:${PORT}`
+            );
+        });
+
+    } catch (error) {
+        console.error("Connection failed:", error.message);
+        await client.close();
+        process.exit(1);
+    }
+}
+
+startServer();
